@@ -41,6 +41,35 @@ fn min_timeout(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
     a.map_or(b, |a_timeout| b.map_or(Some(a_timeout), |b_timeout| Some(a_timeout.min(b_timeout))))
 }
 
+/// Whether the loop has work to do now: a proxy wake up always, a redraw only
+/// while the app is running.
+fn has_work(running: bool, pending_redraw: bool, proxy_woken: bool) -> bool {
+    proxy_woken || (running && pending_redraw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_work;
+
+    #[test]
+    fn a_proxy_wake_up_is_work_while_suspended() {
+        assert!(has_work(false, false, true));
+        assert!(has_work(false, true, true));
+    }
+
+    #[test]
+    fn a_redraw_waits_while_suspended() {
+        assert!(!has_work(false, true, false));
+        assert!(has_work(true, true, false));
+    }
+
+    #[test]
+    fn nothing_pending_is_no_work() {
+        assert!(!has_work(true, false, false));
+        assert!(!has_work(false, false, false));
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SharedFlagSetter {
     flag: Arc<AtomicBool>,
@@ -467,10 +496,11 @@ impl EventLoop {
 
         self.pending_redraw |= self.redraw_flag.get_and_reset();
 
-        timeout = if self.running
-            && (self.pending_redraw
-                || self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed))
-        {
+        timeout = if has_work(
+            self.running,
+            self.pending_redraw,
+            self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed),
+        ) {
             // If we already have work to do then we don't want to block on the next poll
             Some(Duration::ZERO)
         } else {
@@ -498,16 +528,15 @@ impl EventLoop {
                     //
                     // For now, user_events and redraw_requests are the only reasons to expect
                     // a wake up here so we can ignore the wake up if there are no events/requests.
-                    // We also ignore wake ups while suspended.
+                    // Proxy wake ups are delivered while suspended too; a redraw
+                    // request alone waits until the app runs again.
                     self.pending_redraw |= self.redraw_flag.get_and_reset();
                     if !drag_and_drop::pending()
-                        && (!self.running
-                            || (!self.pending_redraw
-                                && !self
-                                    .window_target
-                                    .event_loop_proxy
-                                    .wake_up
-                                    .load(Ordering::Relaxed)))
+                        && !has_work(
+                            self.running,
+                            self.pending_redraw,
+                            self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed),
+                        )
                     {
                         return;
                     }
